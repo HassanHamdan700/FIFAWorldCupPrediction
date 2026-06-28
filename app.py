@@ -3,7 +3,11 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import os
+import math
+import hashlib
+import json
 import warnings
+import requests
 warnings.filterwarnings("ignore")
 
 from sklearn.compose import ColumnTransformer
@@ -31,6 +35,98 @@ ranking_path = os.path.join(D4, "fifa_ranking_2026-06-08.csv")
 editions_path = os.path.join(D4, "world_cup.csv")
 fixtures_path = os.path.join(D3, "wc_2026_fixtures.csv")
 teams_path = os.path.join(D3, "wc_2026_teams.csv")
+
+FOOTBALLDATA_API_KEY = "b541bf7e13f54f2888f0fbab1269f3c3"
+
+FOOTBALLDATA_TO_ENGLISH = {
+    "United States": "USA", "Turkey": "Türkiye",
+    "Bosnia-Herzegovina": "Bosnia and Herzegovina",
+    "Congo DR": "DR Congo", "Cape Verde Islands": "Cape Verde",
+}
+
+OPENFOOTBALL_PATH = os.path.join(os.path.dirname(__file__), "worldcup.json-master", "2026", "worldcup.json")
+
+OPENFOOTBALL_TO_FIXTURES = {
+    "Czech Republic": "Czechia",
+    "Turkey": "Türkiye",
+    "Bosnia & Herzegovina": "Bosnia and Herzegovina",
+    "Korea Republic": "South Korea",
+    "IR Iran": "Iran",
+    "Côte d'Ivoire": "Ivory Coast",
+    "Cabo Verde": "Cape Verde",
+}
+
+
+@st.cache_data(ttl=3600)
+def load_local_wc_data():
+    try:
+        if not os.path.exists(OPENFOOTBALL_PATH):
+            return None
+        with open(OPENFOOTBALL_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        rows = []
+        for m in data.get("matches", []):
+            t1 = OPENFOOTBALL_TO_FIXTURES.get(m["team1"], m["team1"])
+            t2 = OPENFOOTBALL_TO_FIXTURES.get(m["team2"], m["team2"])
+            score = m.get("score", {})
+            ft = score.get("ft")
+            has_ft = ft is not None and len(ft) == 2 and ft[0] is not None
+            g1, g2 = ft if has_ft else (None, None)
+            goals1 = m.get("goals1", []) or []
+            goals2 = m.get("goals2", []) or []
+            ht = score.get("ht")
+            has_ht = ht is not None and len(ht) == 2 and ht[0] is not None
+            rows.append({
+                "team1": t1,
+                "team2": t2,
+                "score": f"{g1}-{g2}" if has_ft else "—",
+                "finished": has_ft,
+                "live": False,
+                "date": m.get("date", "") + " " + m.get("time", ""),
+                "round": m.get("round", ""),
+                "ground": m.get("ground", ""),
+                "group": m.get("group", ""),
+                "goals1": goals1,
+                "goals2": goals2,
+                "ht_score": f"{ht[0]}-{ht[1]}" if has_ht else "",
+                "num": m.get("num", 0),
+            })
+        return pd.DataFrame(rows)
+    except Exception as e:
+        return None
+
+@st.cache_data(ttl=600)
+def fetch_live_wc_data():
+    try:
+        headers = {"X-Auth-Token": FOOTBALLDATA_API_KEY}
+        r = requests.get("https://api.football-data.org/v4/competitions/WC/matches", headers=headers, timeout=10)
+        if r.status_code != 200:
+            return None
+        matches = r.json().get("matches", [])
+        rows = []
+        for m in matches:
+            t1 = FOOTBALLDATA_TO_ENGLISH.get(m["homeTeam"]["name"], m["homeTeam"]["name"])
+            t2 = FOOTBALLDATA_TO_ENGLISH.get(m["awayTeam"]["name"], m["awayTeam"]["name"])
+            status = m["status"]
+            score = m["score"]
+            g1 = g2 = None
+            live = status in ("LIVE", "PAUSED", "IN_PLAY")
+            if status == "FINISHED":
+                ft = score.get("fullTime", {})
+                g1, g2 = ft.get("home"), ft.get("away")
+            elif live:
+                ht = score.get("halfTime", {})
+                g1, g2 = ht.get("home"), ht.get("away")
+            rows.append({
+                "team1": t1, "team2": t2,
+                "score": f"{g1}-{g2}" if g1 is not None else "—",
+                "finished": status == "FINISHED",
+                "live": live,
+                "date": m.get("utcDate", ""),
+            })
+        return pd.DataFrame(rows)
+    except Exception:
+        return None
 
 @st.cache_data
 def load_and_clean():
@@ -273,6 +369,12 @@ def merge_all_data(train, test):
     wc_stats["team"] = wc_stats["team"].apply(normalize_team)
     rankings["team"] = rankings["team"].apply(normalize_team)
 
+    def normalize_train_team(name):
+        return str(name).replace("Cura?o", "Curaçao").replace("Curacao", "Curaçao")
+
+    train["team"] = train["team"].apply(normalize_train_team)
+    test["team"] = test["team"].apply(normalize_train_team)
+
     wc_stats = wc_stats.groupby("team").mean().reset_index()
     rankings = rankings.groupby("team").first().reset_index()
 
@@ -332,26 +434,69 @@ def train_models(train):
         final_models[target] = pipeline
     return final_models, FEATURES
 
-def predict_match_outcome(s1, s2):
-    total = s1 + s2
-    if total == 0:
-        return "Draw", 0, 0
-    p1 = s1 / total
-    diff = abs(p1 - 0.5) * 2
-    if diff < 0.15:
-        return "Draw", 0, 0
-    if p1 > 0.5:
-        return "Win", 2, 0
-    return "Loss", 0, 2
+def poisson_pmf(k, lam):
+    return (lam**k * np.exp(-lam)) / math.factorial(k)
 
-def compute_group_standings(teams_df, fixtures_df, strength_map, group_letter):
+def sim_match_score(s1, s2, seed_str, avg_goals=2.5, max_goals=7):
+    """Deterministic weighted-random score from bivariate Poisson."""
+    seed = int(hashlib.md5(seed_str.encode()).hexdigest(), 16) % (2**31)
+    rng = np.random.RandomState(seed)
+    lam1 = avg_goals * s1 / (s1 + s2) if s1 + s2 > 0 else avg_goals / 2
+    lam2 = avg_goals * s2 / (s1 + s2) if s1 + s2 > 0 else avg_goals / 2
+    probs, outcomes = [], []
+    for a in range(max_goals):
+        for b in range(max_goals):
+            probs.append(poisson_pmf(a, lam1) * poisson_pmf(b, lam2))
+            outcomes.append((a, b))
+    probs = np.array(probs)
+    probs /= probs.sum()
+    idx = rng.choice(len(outcomes), p=probs)
+    return outcomes[idx]
+
+def predict_match_outcome(s1, s2, team1="", team2="", avg_goals=2.5):
+    if s1 + s2 == 0:
+        return "Draw", 0, 0
+    g1, g2 = sim_match_score(s1, s2, f"{team1}|{team2}", avg_goals)
+    if g1 > g2:
+        return "Win", g1, g2
+    elif g1 < g2:
+        return "Loss", g1, g2
+    return "Draw", g1, g2
+
+def compute_group_standings(teams_df, fixtures_df, strength_map, group_letter, live_df=None):
     grp_teams = teams_df[teams_df["group"] == group_letter]["team"].tolist()
     grp_matches = fixtures_df[(fixtures_df["group"] == group_letter) & (fixtures_df["stage"] == "Group Stage")]
     standings = {t: {"Pts": 0, "W": 0, "D": 0, "L": 0, "GF": 0, "GA": 0, "GD": 0} for t in grp_teams}
     match_preds = []
     for _, m in grp_matches.iterrows():
         t1, t2 = m["team1"], m["team2"]
-        outcome, g1, g2 = predict_match_outcome(strength_map.get(t1, 0), strength_map.get(t2, 0))
+        real = None
+        t1_scorers, t2_scorers = [], []
+        if live_df is not None:
+            real_row = live_df[(live_df["team1"] == t1) & (live_df["team2"] == t2) & live_df["finished"]]
+            swapped = False
+            if len(real_row) == 0:
+                real_row = live_df[(live_df["team1"] == t2) & (live_df["team2"] == t1) & live_df["finished"]]
+                swapped = True
+            if len(real_row) > 0:
+                real = real_row.iloc[0]
+                if "goals1" in live_df.columns:
+                    if swapped:
+                        t1_scorers = real.get("goals2", []) or []
+                        t2_scorers = real.get("goals1", []) or []
+                    else:
+                        t1_scorers = real.get("goals1", []) or []
+                        t2_scorers = real.get("goals2", []) or []
+        if real is not None:
+            score_parts = real["score"].split("-")
+            raw_g1, raw_g2 = int(score_parts[0]), int(score_parts[1])
+            if t1 == real["team1"]:
+                g1, g2 = raw_g1, raw_g2
+            else:
+                g1, g2 = raw_g2, raw_g1
+            outcome = "Draw" if g1 == g2 else "Win" if g1 > g2 else "Loss"
+        else:
+            outcome, g1, g2 = predict_match_outcome(strength_map.get(t1, 0), strength_map.get(t2, 0), t1, t2)
         for t, otc, gft, gat in [(t1, outcome, g1, g2), (t2, "Loss" if outcome == "Win" else "Win" if outcome == "Loss" else "Draw", g2, g1)]:
             st_row = standings[t]
             st_row["Pts"] += 3 if otc == "Win" else 1 if otc == "Draw" else 0
@@ -361,13 +506,37 @@ def compute_group_standings(teams_df, fixtures_df, strength_map, group_letter):
             st_row["GF"] += gft
             st_row["GA"] += gat
             st_row["GD"] += gft - gat
-        match_preds.append({"Team 1": t1, "Team 2": t2, "Prediction": outcome, "Score": f"{g1}-{g2}", "Date": m["date"]})
+        label = f"{g1}-{g2}" + (" (LIVE)" if real is not None else "")
+        scorers_str = ""
+        if t1_scorers or t2_scorers:
+            parts = []
+            if t1_scorers:
+                parts.append("🏠 " + "; ".join([f"{g.get('name','?')} {g.get('minute','')}'" for g in t1_scorers]))
+            if t2_scorers:
+                parts.append("✈️ " + "; ".join([f"{g.get('name','?')} {g.get('minute','')}'" for g in t2_scorers]))
+            scorers_str = " | ".join(parts)
+        match_preds.append({"Team 1": t1, "Team 2": t2, "Result": label, "Scorers": scorers_str, "Date": m["date"]})
     standings_df = pd.DataFrame(standings).T
     standings_df = standings_df.sort_values(["Pts", "GD", "GF"], ascending=False)
     standings_df.index.name = "Team"
     standings_df = standings_df.reset_index()
     standings_df.insert(0, "Pos", range(1, len(standings_df) + 1))
     return standings_df, pd.DataFrame(match_preds)
+
+def compute_qualified_teams(teams_df, fixtures_df, strength_map, live_df=None):
+    groups = sorted(teams_df["group"].unique())
+    all_standings = {}
+    all_third = []
+    for g in groups:
+        s_df, _ = compute_group_standings(teams_df, fixtures_df, strength_map, g, live_df)
+        all_standings[g] = s_df
+        if len(s_df) > 2:
+            third = s_df.iloc[2]
+            all_third.append((g, third["Team"], third["Pts"], third["GD"], third["GF"]))
+    all_third.sort(key=lambda x: (x[2], x[3], x[4]), reverse=True)
+    best_third_teams = {t[1] for t in all_third[:8]}
+    return all_standings, best_third_teams
+
 
 def main():
     with st.spinner("Loading and cleaning core data..."):
@@ -385,6 +554,9 @@ def main():
         return np.zeros(len(X))
 
     predictions = test[["version", "team", "continent"]].copy()
+    predictions["team"] = predictions["team"].replace({
+        "Czech Republic": "Czechia", "Turkey": "Türkiye", "United States": "USA",
+    })
     for target in TARGETS:
         predictions[f"p_{target}"] = predict_prob(final_models[target], test[FEATURES])
     predictions["score_quarter_finalist"] = predictions["p_quarter_finalist"]
@@ -426,11 +598,96 @@ def main():
         for _, row in w_teams.iterrows():
             st.markdown(f"<h2 style='color: gold;'>{row['team']}</h2>", unsafe_allow_html=True)
 
-    st.divider()
-    st.header("📅 2026 World Cup - Group Stage Predictions")
+    strength_map = predictions.set_index("team")["score_quarter_finalist"].to_dict()
     teams_df, fixtures_df = load_fixtures()
 
-    strength_map = predictions.set_index("team")["score_quarter_finalist"].to_dict()
+    live_df = load_local_wc_data()
+    source_label = "openfootball data"
+    if live_df is None:
+        live_df = fetch_live_wc_data()
+        source_label = "football-data.org"
+    if live_df is not None:
+        played = live_df[live_df["finished"]]
+        if len(played) > 0:
+            st.divider()
+            st.header(f"📊 Live Results ({source_label})")
+            played_sorted = played.sort_values(["date", "num"]).reset_index(drop=True)
+
+            def format_scorers(gl):
+                if not gl or len(gl) == 0:
+                    return ""
+                parts = []
+                for g in gl[:3]:
+                    name = g.get("name", "?")
+                    minute = str(g.get("minute", ""))
+                    parts.append(f"{name} {minute}'")
+                if len(gl) > 3:
+                    parts.append(f"+{len(gl)-3}")
+                return ", ".join(parts)
+
+            rows = []
+            correct = 0
+            for _, m in played_sorted.iterrows():
+                pred = strength_map.get(m["team1"], 0) - strength_map.get(m["team2"], 0)
+                g1, g2 = int(m["score"].split("-")[0]), int(m["score"].split("-")[1])
+                actual = g1 - g2
+                outcome = "W" if actual > 0 else "D" if actual == 0 else "L"
+                pred_outcome = "W" if pred > 0 else "D" if pred == 0 else "L"
+                s1 = format_scorers(m.get("goals1"))
+                s2 = format_scorers(m.get("goals2"))
+                scorers = f"{s1}" + (f"  |  {s2}" if s2 else "")
+                round_label = m.get("round", "").replace("Matchday ", "MD ")
+                rows.append({
+                    "Round": round_label,
+                    "Team 1": m["team1"],
+                    "Score": f"{g1}–{g2}",
+                    "Team 2": m["team2"],
+                    "HT": m.get("ht_score", ""),
+                    "Scorers": scorers,
+                    "Correct": "✓" if outcome == pred_outcome else "✗",
+                })
+                if outcome == pred_outcome:
+                    correct += 1
+
+            result_df = pd.DataFrame(rows)
+            st.dataframe(
+                result_df,
+                column_config={
+                    "Round": st.column_config.TextColumn("Round", width="small"),
+                    "Score": st.column_config.TextColumn("Score", width="small",
+                        help="Full-time score (en-dash)"),
+                    "HT": st.column_config.TextColumn("HT", width="small",
+                        help="Half-time score"),
+                    "Scorers": st.column_config.TextColumn("Scorers", width="large"),
+                    "Correct": st.column_config.TextColumn("✓", width="small",
+                        help="Prediction correct?"),
+                },
+                use_container_width=True, hide_index=True,
+            )
+
+            acc = correct / len(played_sorted) * 100
+            st.info(f"Prediction accuracy on finished matches: **{correct}/{len(played_sorted)}** ({acc:.0f}% — winner direction only)")
+
+        st.divider()
+        st.header("✅ Qualified Teams (Round of 32)")
+        all_standings, best_third_teams = compute_qualified_teams(teams_df, fixtures_df, strength_map, live_df)
+        cols = st.columns(4)
+        for i, (g, s_df) in enumerate(sorted(all_standings.items())):
+            with cols[i % 4]:
+                st.markdown(f"**Group {g}**")
+                for _, row in s_df.iterrows():
+                    team = row["Team"]
+                    pos = int(row["Pos"])
+                    if pos <= 2:
+                        ord = "st" if pos == 1 else "nd" if pos == 2 else "rd"
+                        st.markdown(f"✅ **{team}** ({pos}{ord})")
+                    elif team in best_third_teams:
+                        st.markdown(f"⭐ {team} (3rd*)")
+        st.caption(f"*Best 8 third-placed teams advance ({len(best_third_teams)} qualified from 12 groups)")
+
+    st.divider()
+    st.header("📅 2026 World Cup - Group Stage Predictions")
+
     groups = sorted(teams_df["group"].unique())
     group_tabs = st.tabs([f"Group {g}" for g in groups])
     for tab, g in zip(group_tabs, groups):
@@ -440,7 +697,7 @@ def main():
             st.subheader(f"Group {g} Teams")
             st.dataframe(grp_teams, use_container_width=True, hide_index=True)
 
-            standings_df, match_preds = compute_group_standings(teams_df, fixtures_df, strength_map, g)
+            standings_df, match_preds = compute_group_standings(teams_df, fixtures_df, strength_map, g, live_df)
             col_s, col_m = st.columns([1, 1.2])
             with col_s:
                 st.subheader("Predicted Standings")
@@ -451,8 +708,12 @@ def main():
                 st.dataframe(standings_df.style.apply(highlight_top2, axis=1), use_container_width=True, hide_index=True)
                 st.caption("🟢 Top 2 advance to Round of 32")
             with col_m:
-                st.subheader("Predicted Match Results")
-                st.dataframe(match_preds, use_container_width=True, hide_index=True)
+                st.subheader("Match Results")
+                has_live = " (LIVE)" in match_preds.to_string()
+                st.dataframe(match_preds, use_container_width=True, hide_index=True,
+                             column_config={"Scorers": st.column_config.TextColumn("Scorers", width="medium")})
+                if has_live:
+                    st.caption("📡 Results marked (LIVE) are real match outcomes from openfootball data")
 
     st.divider()
     st.header("🔍 Team Selector")
@@ -492,6 +753,29 @@ def main():
         for i, v in enumerate(stage_probs):
             ax.text(i, v + 0.02, f"{v:.1%}", ha="center", fontweight="bold")
         st.pyplot(fig)
+
+    st.divider()
+    st.header("⚔️ Head-to-Head Match Predictor")
+    col_h1, col_h2, col_h3 = st.columns([1, 1, 2])
+    with col_h1:
+        team_a = st.selectbox("Team A", all_teams, key="h2h_a")
+    with col_h2:
+        team_b = st.selectbox("Team B", all_teams, key="h2h_b", index=min(1, len(all_teams) - 1))
+    strength_a = strength_map.get(team_a, 0)
+    strength_b = strength_map.get(team_b, 0)
+    outcome, ga, gb = predict_match_outcome(strength_a, strength_b)
+    team_a_prob = strength_a / (strength_a + strength_b) if (strength_a + strength_b) > 0 else 0.5
+    team_b_prob = strength_b / (strength_a + strength_b) if (strength_a + strength_b) > 0 else 0.5
+    with col_h3:
+        st.markdown(
+            f"<div style='text-align:center; padding:10px; border:2px solid #ddd; border-radius:10px;'>"
+            f"<h2>{team_a} {ga} — {gb} {team_b}</h2>"
+            f"<p style='font-size:1.1em; color:gray;'>({outcome})</p>"
+            f"<p>Win probability: {team_a_prob:.1%} — {team_b_prob:.1%}</p>"
+            f"<p style='font-size:0.9em; color:gray;'>Expected goals: {strength_a / (strength_a + strength_b) * 2.5:.2f} vs {strength_b / (strength_a + strength_b) * 2.5:.2f}</p>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
 
     st.divider()
     st.header("📊 Full Predictions (All 48 Teams)")
